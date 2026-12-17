@@ -6,4 +6,3 @@ html2text==2025.4.15
 python-telegram-bot==22.8
 requests==2.34.2
 validators==0.35.0
-yt-dlp==2026.10.26

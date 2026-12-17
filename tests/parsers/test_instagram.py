@@ -1,44 +1,42 @@
 """
-Tests for the Instagram parser (backed by yt-dlp).
+Tests for the Instagram parser (backed by the InstaFix mirror).
 
-yt-dlp is replaced with a fake `YoutubeDL` — no network access. Fixtures in
-fixtures/instagram mirror the shape of yt-dlp info dicts for Instagram with
-anonymised IDs and URLs:
-  reel.json            — single video post / reel
-  carousel_mixed.json  — carousel: two videos and a photo item yt-dlp could not extract (null)
+`requests.get` is replaced with a fake — no network access.
 """
 
 import json
-import pathlib
-from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pytest
+import requests
 
-from core.domain.entity import Content, Link, Video
+from core.domain.entity import Content, Link, Photo, Video
 from core.exceptions import InvalidUrlError, ParseError
 from parsers.instagram.parser import Parser as InstagramParser
 
-_F = pathlib.Path(__file__).parent.parent / "fixtures" / "instagram"
-
-REEL_FIXTURE = json.loads((_F / "reel.json").read_text())
-CAROUSEL_FIXTURE = json.loads((_F / "carousel_mixed.json").read_text())
-
-REEL_URL = "https://www.instagram.com/reels/ABC123xyz/"
 POST_URL = "https://www.instagram.com/p/ABC123xyz/"
+REEL_URL = "https://www.instagram.com/reels/ABC123xyz/"
+SHARE_URL = "https://www.instagram.com/share/ABC123xyz/"
+
+PAGE_HTML = (
+    '<meta name="twitter:title" content="@some.user"/>'
+    '<meta property="og:description" content="Caption &amp; tags"/>'
+    '<meta property="og:image" content="https://eeinstagram.com/images/ABC123xyz/1"/>'
+)
 
 
-class FakeYoutubeDL:
-    """Stands in for yt_dlp.YoutubeDL; records options, returns a canned info dict."""
+class FakeResponse:
+    def __init__(self, text="", content_type="text/html", length=None, ok=True, url=""):
+        self.text = text
+        self.ok = ok
+        self.url = url
+        self.headers = {"Content-Type": content_type}
+        if length is not None:
+            self.headers["Content-Length"] = str(length)
 
-    instances: list["FakeYoutubeDL"] = []
-    result: dict | None = None
-    errors: list[str] = []
-
-    def __init__(self, options):
-        self.options = options
-        self.calls = []
-        FakeYoutubeDL.instances.append(self)
+    def raise_for_status(self):
+        if not self.ok:
+            raise requests.HTTPError("503")
 
     def __enter__(self):
         return self
@@ -46,25 +44,35 @@ class FakeYoutubeDL:
     def __exit__(self, *exc):
         return False
 
-    def extract_info(self, url, download=True):
-        self.calls.append((url, download))
-        for msg in FakeYoutubeDL.errors:
-            self.options["logger"].error(msg)
-        return FakeYoutubeDL.result
+
+def slide(kind: str) -> FakeResponse:
+    return FakeResponse(content_type=f"{kind}/x", length=100)
 
 
-@pytest.fixture
-def ydl():
-    FakeYoutubeDL.instances = []
-    FakeYoutubeDL.result = None
-    FakeYoutubeDL.errors = []
-    with patch("parsers.instagram.parser.YoutubeDL", FakeYoutubeDL):
-        yield FakeYoutubeDL
+EMPTY = FakeResponse(length=0)
+
+
+def fake_get(slides: list[str], page: FakeResponse | None = None):
+    """Page request gets `page`; slide N gets the Nth entry of `slides`, then an empty body."""
+    page = page or FakeResponse(PAGE_HTML)
+
+    def get(url, **kwargs):
+        if "/videos/" not in url:
+            return page
+        index = int(url.rsplit("/", 1)[1])
+        return slide(slides[index - 1]) if index <= len(slides) else EMPTY
+
+    return get
 
 
 @pytest.fixture
 def parser():
     return InstagramParser()
+
+
+def parse(parser, url, **fake):
+    with patch("parsers.instagram.parser.requests.get", fake_get(**fake)):
+        return parser.parse(url)
 
 
 class TestSupports:
@@ -76,6 +84,7 @@ class TestSupports:
             "https://www.instagram.com/reel/ABC123/",
             "https://www.instagram.com/share/ABC123/",
             "https://instagram.com/p/ABC123/?img_index=1",
+            "https://www.instagram.com/p/DgXWda5x90L/?gwpx=NTc4&utm_source=ig_web_copy_link",
         ],
     )
     def test_supported(self, parser, url):
@@ -83,127 +92,205 @@ class TestSupports:
 
     @pytest.mark.parametrize(
         "url",
-        ["https://x.com/user/status/123", "https://www.instagram.com/someuser/"],
+        [
+            "https://www.instagram.com/some.user/",
+            "https://example.com/p/ABC123/",
+        ],
     )
     def test_unsupported(self, parser, url):
         assert not parser.supports(url)
 
 
-def test_rejects_unsupported_url(parser, ydl):
+def test_rejects_unsupported_url(parser):
     with pytest.raises(InvalidUrlError):
-        parser.parse("https://www.instagram.com/someuser/")
-    assert ydl.instances == []
+        parser.parse("https://example.com/p/ABC123/")
 
 
-class TestOptions:
-    def test_extracts_without_download(self, parser, ydl):
-        ydl.result = REEL_FIXTURE
-        parser.parse(REEL_URL)
-        assert ydl.instances[0].calls == [(REEL_URL, False)]
-
-    def test_prefers_progressive_format(self, parser, ydl):
-        ydl.result = REEL_FIXTURE
-        parser.parse(REEL_URL)
-        assert ydl.instances[0].options["format"].startswith("best[vcodec!=none][acodec!=none]")
-
-    def test_no_proxy_by_default(self, parser, ydl):
-        ydl.result = REEL_FIXTURE
-        parser.parse(REEL_URL)
-        assert "proxy" not in ydl.instances[0].options
-
-    def test_proxy_passed_when_configured(self, ydl):
-        ydl.result = REEL_FIXTURE
-        InstagramParser(proxy="http://proxy.test:3128").parse(REEL_URL)
-        assert ydl.instances[0].options["proxy"] == "http://proxy.test:3128"
-
-
-class TestReel:
-    @pytest.fixture
-    def content(self, parser, ydl):
-        ydl.result = REEL_FIXTURE
-        return parser.parse(REEL_URL)
-
-    def test_returns_content(self, content):
+class TestContent:
+    def test_photo_post(self, parser):
+        content = parse(parser, POST_URL, slides=["image"])
         assert isinstance(content, Content)
-        assert content.backlink.url == REEL_URL
+        assert content.backlink == Link(POST_URL)
+        assert content.text == "Caption & tags"
+        assert content.author == Link("https://www.instagram.com/some.user/", "some.user")
+        assert content.media == [Photo(resource_url="https://eeinstagram.com/images/ABC123xyz/1")]
 
-    def test_video(self, content):
-        assert len(content.media) == 1
-        video = content.media[0]
-        assert isinstance(video, Video)
-        assert video.resource_url == REEL_FIXTURE["url"]
-        assert video.thumbnail_url == REEL_FIXTURE["thumbnail"]
-        assert video.mime_type == "video/mp4"
-
-    def test_text_is_raw_caption(self, content):
-        # Sanitising is the renderer's job (shared.htmls.sanitize_html).
-        assert content.text == REEL_FIXTURE["description"]
-
-    def test_author(self, content):
-        assert content.author == Link("https://www.instagram.com/some.user/", "Display Name")
-
-    def test_created_at_is_utc(self, content):
-        assert content.created_at == datetime.fromtimestamp(REEL_FIXTURE["timestamp"], UTC)
-        assert content.created_at.tzinfo is UTC
-
-    def test_metrics(self, content):
-        assert content.metrics == ["💬 10", "❤️ 6K"]
-
-
-def test_missing_metadata_is_none(parser, ydl):
-    ydl.result = {"id": "x", "url": "https://instagram.cdn.test/v.mp4", "description": ""}
-    content = parser.parse(REEL_URL)
-    assert content.text is None
-    assert content.author is None
-    assert content.created_at is None
-    assert content.metrics is None
-    assert content.media[0].thumbnail_url is None
-
-
-def test_author_falls_back_to_username(parser, ydl):
-    ydl.result = {"url": "https://instagram.cdn.test/v.mp4", "channel": "some.user"}
-    assert parser.parse(REEL_URL).author.text == "some.user"
-
-
-class TestCarousel:
-    @pytest.fixture
-    def content(self, parser, ydl):
-        ydl.result = CAROUSEL_FIXTURE
-        ydl.errors = ["ERROR: [Instagram] child2: No video formats found!"]
-        return parser.parse(POST_URL)
-
-    def test_keeps_only_extracted_videos(self, content):
-        assert [m.resource_url for m in content.media] == [
-            "https://instagram.cdn.test/v/child1.mp4",
-            "https://instagram.cdn.test/v/child3.mp4",
+    def test_reel(self, parser):
+        content = parse(parser, REEL_URL, slides=["video"])
+        assert content.media == [
+            Video(
+                resource_url="https://eeinstagram.com/videos/ABC123xyz/1",
+                mime_type="video/mp4",
+                thumbnail_url="https://eeinstagram.com/images/ABC123xyz/1",
+            )
         ]
 
-    def test_post_level_fields_win(self, content):
-        assert content.text == "Carousel caption"
-        assert content.author.url == "https://www.instagram.com/some.user/"
+    def test_mixed_carousel_keeps_order_and_types(self, parser):
+        content = parse(parser, POST_URL, slides=["video", "image", "video"])
+        assert [type(m) for m in content.media] == [Video, Photo, Video]
 
-    def test_missing_fields_fall_back_to_first_item(self, content):
-        assert content.created_at == datetime.fromtimestamp(1793636092, UTC)
-        assert content.metrics == ["💬 2K", "❤️ 2M"]
+    def test_tracking_query_is_ignored(self, parser):
+        url = POST_URL + "?gwpx=NTc4&utm_source=ig_web_copy_link"
+        content = parse(parser, url, slides=["image"])
+        assert content.backlink == Link(url)
+
+    def test_missing_caption_and_author_are_none(self, parser):
+        page = FakeResponse('<meta property="og:image" content="x"/>')
+        content = parse(parser, POST_URL, slides=["image"], page=page)
+        assert content.text is None
+        assert content.author is None
+
+    def test_slides_are_capped(self, parser):
+        content = parse(parser, POST_URL, slides=["image"] * 25)
+        assert len(content.media) == 20
+
+
+def embed_page(post: dict) -> FakeResponse:
+    """Builds an embed page: the post is a JSON string inside a script, escaped twice."""
+    inner = json.dumps({"gql_data": {"shortcode_media": post}})
+    return FakeResponse(f"<script>x({json.dumps(inner)})</script>")
+
+
+VIDEO_POST = {
+    "is_video": True,
+    "video_url": "https://cdn.test/v.mp4",
+    "display_url": "https://cdn.test/t.jpg",
+    "owner": {"username": "some.user"},
+    "edge_media_to_caption": {"edges": [{"node": {"text": "Embed caption"}}]},
+    "edge_media_to_comment": {"count": 1800},
+    "edge_liked_by": {"count": 181000},
+}
+
+
+def get_with_dead_mirror(embed: FakeResponse):
+    """The mirror does not know the post; the embed page answers with `embed`."""
+
+    def get(url, **kwargs):
+        if "/embed/" in url:
+            return embed
+        if "/videos/" in url:
+            return FakeResponse(ok=False)
+        return FakeResponse('<meta property="og:description" content="Post not found"/>')
+
+    return get
+
+
+class TestEmbedFallback:
+    def parse(self, parser, embed):
+        with patch("parsers.instagram.parser.requests.get", get_with_dead_mirror(embed)):
+            return parser.parse(REEL_URL)
+
+    def test_video(self, parser):
+        content = self.parse(parser, embed_page(VIDEO_POST))
+        assert content.text == "Embed caption"
+        assert content.author == Link("https://www.instagram.com/some.user/", "some.user")
+        assert content.metrics == ["💬 2K", "❤️ 181K"]
+        assert content.media == [
+            Video(
+                resource_url="https://cdn.test/v.mp4",
+                mime_type="video/mp4",
+                thumbnail_url="https://cdn.test/t.jpg",
+            )
+        ]
+
+    def test_carousel(self, parser):
+        photo = {"display_url": "https://cdn.test/p.jpg"}
+        post = {
+            "owner": {"username": "some.user"},
+            "edge_sidecar_to_children": {"edges": [{"node": VIDEO_POST}, {"node": photo}]},
+        }
+        content = self.parse(parser, embed_page(post))
+        assert [type(m) for m in content.media] == [Video, Photo]
+        assert content.text is None
+        assert content.metrics is None
+
+    def parse_embed(self, parser, embed):
+        with patch("parsers.instagram.parser.requests.get", return_value=embed):
+            return parser._from_embed(REEL_URL, "ABC123xyz")
+
+    def test_page_without_data(self, parser):
+        with pytest.raises(ParseError, match="not found"):
+            self.parse_embed(parser, FakeResponse("<html></html>"))
+
+    def test_unknown_data_format(self, parser):
+        inner = json.dumps({"gql_data": {"other": 1}, "x": "shortcode_media"})
+        with pytest.raises(ParseError, match="unknown format"):
+            self.parse_embed(parser, FakeResponse(f"<script>x({json.dumps(inner)})</script>"))
+
+    def test_embed_error(self, parser):
+        with pytest.raises(ParseError, match="Failed to load"):
+            self.parse_embed(parser, FakeResponse(ok=False))
+
+
+class TestRedirectFallback:
+    @staticmethod
+    def get(media: FakeResponse):
+        """The mirror and the embed page fail; the redirect host answers with `media`."""
+
+        def get(url, **kwargs):
+            if "kkinstagram.com" in url:
+                return media
+            return get_with_dead_mirror(FakeResponse("<html></html>"))(url, **kwargs)
+
+        return get
+
+    @pytest.mark.parametrize(
+        ("kind", "expected"),
+        [
+            ("video", Video(resource_url="https://cdn.test/m", mime_type="video/mp4")),
+            ("image", Photo(resource_url="https://cdn.test/m")),
+        ],
+    )
+    def test_media(self, parser, kind, expected):
+        media = slide(kind)
+        media.url = "https://cdn.test/m"
+        with patch("parsers.instagram.parser.requests.get", self.get(media)):
+            content = parser.parse(REEL_URL)
+        assert content.media == [expected]
+        assert content.text is None
+        assert content.author is None
+
+    def test_html_answer_is_not_media(self, parser):
+        with patch("parsers.instagram.parser.requests.get", self.get(FakeResponse("<html/>"))):
+            with pytest.raises(ParseError, match="not found"):
+                parser.parse(REEL_URL)
+
+
+class TestShareLink:
+    def test_resolves_to_post(self, parser):
+        share = FakeResponse(url="https://www.instagram.com/reel/ABC123xyz/?igsh=1")
+
+        def get(url, **kwargs):
+            if "/share/" in url:
+                return share
+            return fake_get(slides=["video"])(url, **kwargs)
+
+        with patch("parsers.instagram.parser.requests.get", get):
+            content = parser.parse(SHARE_URL)
+        assert content.backlink == Link(SHARE_URL)
+        assert len(content.media) == 1
+
+    def test_not_a_post(self, parser):
+        share = FakeResponse(url="https://www.instagram.com/accounts/login/")
+        with patch("parsers.instagram.parser.requests.get", return_value=share):
+            with pytest.raises(ParseError, match="does not lead to a post"):
+                parser.parse(SHARE_URL)
 
 
 class TestFailures:
-    def test_photo_post(self, parser, ydl):
-        ydl.errors = ["ERROR: [Instagram] ABC123xyz: There is no video in this post"]
-        with pytest.raises(ParseError, match="photo posts are not supported"):
-            parser.parse(POST_URL)
+    def test_every_source_fails(self, parser):
+        with pytest.raises(ParseError, match="not found"):
+            parse(parser, POST_URL, slides=["image"], page=FakeResponse(ok=False))
 
-    def test_photo_only_carousel(self, parser, ydl):
-        ydl.result = {"_type": "playlist", "channel": "some.user", "entries": [None, None]}
-        ydl.errors = ["ERROR: [Instagram] c1: No video formats found!"] * 2
-        with pytest.raises(ParseError, match="photo posts are not supported"):
-            parser.parse(POST_URL)
+    def test_page_without_image(self, parser):
+        page = FakeResponse('<meta property="og:description" content="x"/>')
+        with pytest.raises(ParseError, match="not found"):
+            parse(parser, POST_URL, slides=["image"], page=page)
 
-    def test_other_error_is_reported(self, parser, ydl):
-        ydl.errors = ["ERROR: [Instagram] ABC123xyz: Requested content is not available"]
-        with pytest.raises(ParseError, match="Requested content is not available"):
-            parser.parse(POST_URL)
+    def test_no_slides_falls_back_to_embed(self, parser):
+        with pytest.raises(ParseError, match="not found"):
+            parse(parser, POST_URL, slides=[])
 
-    def test_no_data_without_errors(self, parser, ydl):
-        with pytest.raises(ParseError, match="no data"):
-            parser.parse(POST_URL)
+    def test_unknown_slide_type_stops_reading(self, parser):
+        with pytest.raises(ParseError, match="not found"):
+            parse(parser, POST_URL, slides=["text"])

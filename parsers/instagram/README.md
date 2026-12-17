@@ -1,7 +1,7 @@
 # Instagram Parser
 
-Extracts video (post / reel / carousel videos) from an Instagram link, with caption, author,
-publish date and like / comment counters.
+Extracts photos and videos (posts, reels, carousels) from an Instagram link, with caption and
+author.
 
 ## Supported links
 - `https://instagram.com/p/<id>/`
@@ -9,23 +9,30 @@ publish date and like / comment counters.
 - `https://instagram.com/share/<id>/`
 
 ## Data source
-[yt-dlp](https://github.com/yt-dlp/yt-dlp), used as a library (`extract_info(download=False)`).
-The parser asks for a progressive mp4 (video + audio in one file), so no muxing is needed; the bot
-downloads the CDN URL itself.
+The [InstaFix](https://github.com/Wikidepia/InstaFix) mirror `eeinstagram.com`. It answers only
+link-preview bots, so the parser sends a Telegram bot User-Agent.
+- `/p/<id>/` gives the caption and the author name.
+- `/videos/<id>/<n>` gives slide `n`. The mirror serves the picture for a photo
+  slide, so the `Content-Type` tells photos from videos. The parser reads slides from 1 until the
+  mirror returns an empty body, up to 20.
+- `/images/<id>/<n>` gives the photo URL and the video thumbnail.
+
+If the mirror does not know the post, the parser reads the Instagram embed page
+(`instagram.com/p/<id>/embed/captioned/`). Its JSON holds video and photo URLs, caption, author and
+like and comment counters. The mirror does not give the counters.
+
+If the embed page has no data, the parser asks `kkinstagram.com/p/<id>/`. It redirects a preview
+bot to the media file. The parser takes the file URL. This gives one video or photo, no caption.
+
+A `share/` link is opened once to find the post it redirects to.
 
 ## Configuration
-| Env               | Purpose                                                                    | Required |
-|-------------------|----------------------------------------------------------------------------|----------|
-| `INSTAGRAM_PROXY` | Proxy for yt-dlp requests to Instagram, e.g. `http://user:pass@host:3128`. | no       |
-
-Only extraction goes through the proxy; media is downloaded from the CDN directly (CDN URLs are
-not bound to the extracting IP).
+None. The parser uses the common parser timeout.
 
 ## Registration
 `@register("instagram")` → service key `parser_instagram`.
 
 ## Notes & limitations
-- **Photo posts are not supported** — yt-dlp extracts video only. Photo-only posts and
-  photo-only carousels raise `ParseError`; photo items of mixed carousels are skipped.
-- Instagram breaks yt-dlp's extractor from time to time: bump `yt-dlp` in `requirements.txt` and
-  rebuild the PyInstaller binary when extraction starts failing.
+- The mirror is a third-party service. If it stops answering, the parser uses the embed page, then `kkinstagram.com`.
+- If all three fail, the parser raises `ParseError`.
+- Neither source gives a publish date.

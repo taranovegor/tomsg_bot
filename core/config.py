@@ -11,13 +11,6 @@ class TelegramConfig:
         self.base_url = os.getenv("TELEGRAM_BASE_URL")
 
 
-class InstagramConfig:
-    _required = ()
-
-    def __init__(self):
-        self.proxy = os.getenv("INSTAGRAM_PROXY") or None
-
-
 class RedditConfig:
     _required = ("client_id", "client_secret")
 
@@ -82,7 +75,6 @@ class Config:
         self.parser_http_timeout = int(os.getenv("PARSER_HTTP_TIMEOUT", "30"))
         self.telegram = TelegramConfig()
         self.discord = DiscordConfig()
-        self.instagram = InstagramConfig()
         self.reddit = RedditConfig()
         self.google_analytics = GoogleAnalyticsConfig()
         self.tiktok = TikTokConfig()
@@ -94,7 +86,6 @@ class Config:
         missing = []
         for name in (
             "telegram",
-            "instagram",
             "reddit",
             "tiktok",
             "google_analytics",

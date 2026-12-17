@@ -1,52 +1,50 @@
+import html
+import json
 import logging
 import re
-from datetime import UTC, datetime
 
-from yt_dlp import YoutubeDL
+import requests
 
 from core import (
     Content,
     InvalidUrlError,
     Link,
     ParseError,
+    Photo,
     Video,
 )
 from core import (
     Parser as BaseParser,
 )
 
-# Prefer a single progressive file (video + audio) so no muxing is needed.
-_FORMAT = "best[vcodec!=none][acodec!=none]/best"
-
-
-class _YtDlpLogger:
-    """Route yt-dlp output to logging and remember errors for the ParseError message."""
-
-    def __init__(self):
-        self.errors: list[str] = []
-
-    def debug(self, msg: str) -> None:
-        pass
-
-    def info(self, msg: str) -> None:
-        pass
-
-    def warning(self, msg: str) -> None:
-        logging.debug("yt-dlp: %s", msg)
-
-    def error(self, msg: str) -> None:
-        self.errors.append(msg)
-        logging.debug("yt-dlp: %s", msg)
+# InstaFix mirror. It answers only link-preview bots, so requests send a bot User-Agent.
+_PAGE_URL = "https://eeinstagram.com/p/{code}/"
+_IMAGE_URL = "https://eeinstagram.com/images/{code}/{index}"
+_SLIDE_URL = "https://eeinstagram.com/videos/{code}/{index}"
+_EMBED_URL = "https://www.instagram.com/p/{code}/embed/captioned/"
+# Last resort: answers a preview bot with a redirect to the media file, no caption or author.
+_REDIRECT_URL = "https://kkinstagram.com/p/{code}/"
+_PREVIEW_USER_AGENT = "TelegramBot (like TwitterBot)"
+# Instagram allows up to 20 slides in a post.
+_MAX_SLIDES = 20
 
 
 class Parser(BaseParser):
-    """Instagram parser backed by yt-dlp. Supports video posts and reels only."""
+    """Instagram parser: the InstaFix mirror first, the Instagram embed page as a fallback."""
 
     URL_REGEX = re.compile(r"^https?://(?:www\.)?instagram\.com/(p|reels?|share)/[\w-]+/?.*")
+    POST_CODE_REGEX = re.compile(
+        r"^https?://(?:www\.)?instagram\.com/(?:p|reels?)/(?P<code>[\w-]+)"
+    )
+    # The embed page holds the post as a JSON string inside a script.
+    EMBED_DATA_REGEX = re.compile(r'"((?:[^"\\]|\\.)*shortcode_media(?:[^"\\]|\\.)*)"')
+    META_REGEX = re.compile(
+        r'<meta\s+(?:name|property)="(?P<key>[^"]+)"\s+content="(?P<value>[^"]*)"', re.DOTALL
+    )
 
-    def __init__(self, timeout: int = 30, proxy: str | None = None):
-        self.proxy = proxy
+    def __init__(self, timeout: int = 30):
         self.timeout = timeout
+        self.headers = {"User-Agent": _PREVIEW_USER_AGENT}
 
     def supports(self, url: str) -> bool:
         return bool(self.URL_REGEX.match(url))
@@ -55,76 +53,173 @@ class Parser(BaseParser):
         if not self.URL_REGEX.match(url):
             raise InvalidUrlError()
 
-        logger = _YtDlpLogger()
-        options = {
-            "quiet": True,
-            "no_warnings": True,
-            "noprogress": True,
-            "skip_download": True,
-            # Carousels: skip items without video instead of failing the whole post.
-            "ignoreerrors": True,
-            "socket_timeout": self.timeout,
-            "format": _FORMAT,
-            "logger": logger,
-        }
-        if self.proxy:
-            options["proxy"] = self.proxy
+        code = self._post_code(url)
+        try:
+            return self._from_mirror(url, code)
+        except ParseError as e:
+            logging.debug("instagram mirror failed for %s: %s", code, e)
 
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=False)
+        try:
+            return self._from_embed(url, code)
+        except ParseError as e:
+            logging.debug("instagram embed failed for %s: %s", code, e)
 
-        entries = [e for e in ((info or {}).get("entries") or [info]) if e]
-        media = [self._video(e) for e in entries if e.get("url")]
-        if not media:
-            raise ParseError(self._failure_reason(logger.errors))
+        return self._from_redirect(url, code)
 
-        # Carousel: post-level fields win, missing ones fall back to the first item.
-        meta = {**entries[0], **{k: v for k, v in info.items() if v is not None}}
+    def _from_redirect(self, url: str, code: str) -> Content:
+        try:
+            with requests.get(
+                _REDIRECT_URL.format(code=code),
+                headers=self.headers,
+                timeout=self.timeout,
+                stream=True,
+            ) as response:
+                media_url = response.url
+                content_type = response.headers.get("Content-Type", "")
+                ok = response.ok
+        except requests.RequestException as e:
+            raise ParseError(f"Failed to load Instagram media: {e}") from e
 
+        if ok and content_type.startswith("video/"):
+            media = Video(resource_url=media_url, mime_type="video/mp4")
+        elif ok and content_type.startswith("image/"):
+            media = Photo(resource_url=media_url)
+        else:
+            raise ParseError("Instagram post not found")
+        return Content(backlink=Link(url), media=[media])
+
+    def _from_mirror(self, url: str, code: str) -> Content:
+        meta = self._page_meta(code)
+        username = meta.get("twitter:title", "").lstrip("@") or None
         return Content(
             backlink=Link(url),
-            text=meta.get("description") or None,
-            author=self._author(meta),
-            metrics=self._metrics(meta),
-            created_at=self._created_at(meta),
+            text=meta.get("og:description") or None,
+            author=self._author(username),
+            media=self._slides(code),
+        )
+
+    def _from_embed(self, url: str, code: str) -> Content:
+        try:
+            page = requests.get(
+                _EMBED_URL.format(code=code), headers=self.headers, timeout=self.timeout
+            )
+            page.raise_for_status()
+        except requests.RequestException as e:
+            raise ParseError(f"Failed to load Instagram embed: {e}") from e
+
+        match = self.EMBED_DATA_REGEX.search(page.text)
+        if not match:
+            raise ParseError("Instagram post not found")
+        try:
+            data = json.loads(json.loads(f'"{match[1]}"'))["gql_data"]
+            post = data.get("shortcode_media") or data["xdt_shortcode_media"]
+        except (ValueError, KeyError) as e:
+            raise ParseError("Instagram embed data has an unknown format") from e
+
+        items = [edge["node"] for edge in post.get("edge_sidecar_to_children", {}).get("edges", [])]
+        media = [self._embed_item(item) for item in items or [post]]
+        caption = post.get("edge_media_to_caption", {}).get("edges") or [{}]
+        return Content(
+            backlink=Link(url),
+            text=caption[0].get("node", {}).get("text") or None,
+            author=self._author(post.get("owner", {}).get("username")),
+            metrics=self._metrics(post),
             media=media,
         )
 
     @staticmethod
-    def _failure_reason(errors: list[str]) -> str:
-        no_video = ("There is no video in this post", "No video formats found")
-        if errors and all(any(marker in e for marker in no_video) for e in errors):
-            return "Instagram post has no video; photo posts are not supported"
-        return f"yt-dlp failed to extract media: {errors[-1] if errors else 'no data'}"
-
-    @staticmethod
-    def _video(entry: dict) -> Video:
-        return Video(
-            resource_url=entry["url"],
-            mime_type="video/mp4",
-            thumbnail_url=entry.get("thumbnail"),
-        )
-
-    @staticmethod
-    def _author(meta: dict) -> Link | None:
-        username = meta.get("channel")
-        if not username:
-            return None
-        return Link(f"https://www.instagram.com/{username}/", meta.get("uploader") or username)
+    def _embed_item(item: dict) -> Photo | Video:
+        if item.get("is_video") and item.get("video_url"):
+            return Video(
+                resource_url=item["video_url"],
+                mime_type="video/mp4",
+                thumbnail_url=item.get("display_url"),
+            )
+        return Photo(resource_url=item["display_url"])
 
     @classmethod
-    def _metrics(cls, meta: dict) -> list[str] | None:
+    def _metrics(cls, post: dict) -> list[str] | None:
         metrics = []
-        if meta.get("comment_count") is not None:
-            metrics.append(f"💬 {cls.format_counter(meta['comment_count'])}")
-        if meta.get("like_count") is not None:
-            metrics.append(f"❤️ {cls.format_counter(meta['like_count'])}")
+        comments = post.get("edge_media_to_comment", {}).get("count")
+        likes = post.get("edge_liked_by", {}).get("count")
+        if comments is not None:
+            metrics.append(f"💬 {cls.format_counter(comments)}")
+        if likes is not None:
+            metrics.append(f"❤️ {cls.format_counter(likes)}")
         return metrics or None
 
     @staticmethod
-    def _created_at(meta: dict) -> datetime | None:
-        timestamp = meta.get("timestamp")
-        return datetime.fromtimestamp(timestamp, UTC) if timestamp else None
+    def _author(username: str | None) -> Link | None:
+        if not username:
+            return None
+        return Link(f"https://www.instagram.com/{username}/", username)
+
+    def _post_code(self, url: str) -> str:
+        match = self.POST_CODE_REGEX.match(url)
+        if not match:
+            match = self._resolve_share_link(url)
+        return match["code"]
+
+    def _resolve_share_link(self, url: str) -> re.Match:
+        """Share links redirect to the post URL, which carries the code."""
+        try:
+            with requests.get(url, headers=self.headers, timeout=self.timeout, stream=True) as r:
+                final_url = r.url
+        except requests.RequestException as e:
+            raise ParseError(f"Failed to resolve Instagram share link: {e}") from e
+        match = self.POST_CODE_REGEX.match(final_url)
+        if not match:
+            raise ParseError("Instagram share link does not lead to a post")
+        return match
+
+    def _page_meta(self, code: str) -> dict[str, str]:
+        try:
+            page = requests.get(
+                _PAGE_URL.format(code=code), headers=self.headers, timeout=self.timeout
+            )
+            page.raise_for_status()
+        except requests.RequestException as e:
+            raise ParseError(f"Failed to load Instagram post: {e}") from e
+
+        meta = {m["key"]: html.unescape(m["value"]) for m in self.META_REGEX.finditer(page.text)}
+        if "og:image" not in meta:
+            raise ParseError("Instagram post not found")
+        return meta
+
+    def _slides(self, code: str) -> list[Photo | Video]:
+        """Slides are numbered from 1; the mirror answers an empty body past the last slide."""
+        media = []
+        for index in range(1, _MAX_SLIDES + 1):
+            slide_url = _SLIDE_URL.format(code=code, index=index)
+            try:
+                with requests.get(
+                    slide_url, headers=self.headers, timeout=self.timeout, stream=True
+                ) as response:
+                    content_type = response.headers.get("Content-Type", "")
+                    is_empty = response.headers.get("Content-Length") == "0"
+                    if not response.ok or is_empty:
+                        break
+            except requests.RequestException as e:
+                logging.debug("instagram slide %s of %s failed: %s", index, code, e)
+                break
+
+            # The mirror serves the picture for photo slides, so the type tells them apart.
+            if content_type.startswith("video/"):
+                media.append(
+                    Video(
+                        resource_url=slide_url,
+                        mime_type="video/mp4",
+                        thumbnail_url=_IMAGE_URL.format(code=code, index=index),
+                    )
+                )
+            elif content_type.startswith("image/"):
+                media.append(Photo(resource_url=_IMAGE_URL.format(code=code, index=index)))
+            else:
+                break
+
+        if not media:
+            raise ParseError("Instagram post has no media")
+        return media
 
     @staticmethod
     def format_counter(number: int) -> str:

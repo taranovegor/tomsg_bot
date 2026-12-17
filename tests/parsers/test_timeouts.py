@@ -7,7 +7,7 @@ so the timeout is configurable from a single env var.
 
 import json
 import pathlib
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import responses as responses_lib
@@ -59,15 +59,23 @@ class TestTwitterTimeout:
 
 
 class TestInstagramTimeout:
-    def test_yt_dlp_uses_constructor_timeout(self):
+    def test_requests_use_constructor_timeout(self):
         from parsers.instagram.parser import Parser
 
-        with patch("parsers.instagram.parser.YoutubeDL") as ydl_cls:
-            ydl = ydl_cls.return_value.__enter__.return_value
-            ydl.extract_info.return_value = {"url": "http://cdn.test/v.mp4"}
+        def get(url, **kwargs):
+            response = MagicMock(text='<meta property="og:image" content="x"/>')
+            response.__enter__.return_value = response
+            # One image slide, then an empty body.
+            is_first_slide = url.endswith("/1")
+            response.headers = {"Content-Type": "image/jpeg" if is_first_slide else "text/html"}
+            response.ok = is_first_slide or "/p/" in url
+            return response
+
+        with patch("parsers.instagram.parser.requests.get", side_effect=get) as mock_get:
             Parser(timeout=99).parse("https://www.instagram.com/p/ABC/")
 
-        assert ydl_cls.call_args.args[0]["socket_timeout"] == 99
+        for index in range(len(mock_get.call_args_list)):
+            _assert_timeout_in_call(mock_get, expected_timeout=99, call_index=index)
 
     def test_default_timeout_is_thirty(self):
         from parsers.instagram.parser import Parser

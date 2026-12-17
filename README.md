@@ -53,7 +53,6 @@ make start
 | `TELEGRAM_BOT_TOKEN`            | Telegram bot token. Required for the Telegram front-end.                                           |
 | `TELEGRAM_BASE_URL`             | Optional custom Telegram API base URL. Use this if you run a self-hosted Telegram API or a proxy.  |
 | `DISCORD_BOT_TOKEN`             | Discord bot token. Required for the Discord front-end.                                             |
-| `INSTAGRAM_PROXY`               | Optional proxy for Instagram extraction via yt-dlp, e.g. `http://user:pass@host:3128`.             |
 | `REDDIT_CLIENT_ID`              | Reddit API client ID used for API authentication.                                                  |
 | `REDDIT_CLIENT_SECRET`          | Reddit API client secret for secure API access.                                                    |
 | `REDDIT_APP_OWNER_USERNAME`     | Reddit username of the app owner, sent in the API User-Agent.                                      |
