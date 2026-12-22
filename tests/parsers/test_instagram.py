@@ -213,6 +213,11 @@ class TestEmbedFallback:
         with pytest.raises(ParseError, match="no video file"):
             self.parse_embed(parser, embed_page(post))
 
+    def test_hidden_video_gives_cover_when_nothing_else_works(self, parser):
+        content = self.parse(parser, embed_page({**VIDEO_POST, "video_url": None}))
+        assert content.text == "Embed caption"
+        assert content.media == [Photo(resource_url="https://cdn.test/t.jpg")]
+
     def test_hidden_video_falls_back_to_redirect(self, parser):
         video = slide("video")
         video.url = "https://cdn.test/m"
@@ -344,7 +349,7 @@ class TestShareLink:
 
 class TestFailures:
     def test_every_source_fails(self, parser):
-        with pytest.raises(ParseError, match="not found"):
+        with pytest.raises(ParseError, match="Failed to load"):
             parse(parser, POST_URL, slides=["image"], page=FakeResponse(ok=False))
 
     def test_page_without_image(self, parser):

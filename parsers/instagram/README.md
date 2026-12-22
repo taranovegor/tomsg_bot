@@ -37,5 +37,6 @@ None. The parser uses the common parser timeout.
 
 ## Notes & limitations
 - The mirror is a third-party service. If it stops answering, the parser uses the embed page, then `kkinstagram.com`, then `zzinstagram.com`.
-- If all four fail, the parser raises `ParseError`.
+- If all four fail and the embed page shows the cover of a hidden video, the parser returns the cover as a photo.
+- If there is no cover either, the parser raises `ParseError`.
 - Neither source gives a publish date.

@@ -73,7 +73,12 @@ class Parser(BaseParser):
         except ParseError as e:
             logging.debug("instagram redirect failed for %s: %s", code, e)
 
-        return self._from_pool(url, code)
+        try:
+            return self._from_pool(url, code)
+        except ParseError as e:
+            logging.debug("instagram pool failed for %s: %s", code, e)
+
+        return self._from_embed(url, code, cover_for_hidden_video=True)
 
     def _from_pool(self, url: str, code: str) -> Content:
         for _ in range(_POOL_ATTEMPTS):
@@ -136,7 +141,7 @@ class Parser(BaseParser):
             media=self._slides(code),
         )
 
-    def _from_embed(self, url: str, code: str) -> Content:
+    def _from_embed(self, url: str, code: str, cover_for_hidden_video: bool = False) -> Content:
         try:
             page = requests.get(
                 _EMBED_URL.format(code=code), headers=self.headers, timeout=self.timeout
@@ -155,7 +160,7 @@ class Parser(BaseParser):
             raise ParseError("Instagram embed data has an unknown format") from e
 
         items = [edge["node"] for edge in post.get("edge_sidecar_to_children", {}).get("edges", [])]
-        media = [self._embed_item(item) for item in items or [post]]
+        media = [self._embed_item(item, cover_for_hidden_video) for item in items or [post]]
         caption = post.get("edge_media_to_caption", {}).get("edges") or [{}]
         return Content(
             backlink=Link(url),
@@ -166,16 +171,18 @@ class Parser(BaseParser):
         )
 
     @staticmethod
-    def _embed_item(item: dict) -> Photo | Video:
+    def _embed_item(item: dict, cover_for_hidden_video: bool) -> Photo | Video:
+        """Instagram hides the file of some videos. Without the flag that is an error, so the
+        cover does not pass for a photo; with it, the cover is the best the post can give."""
         if item.get("is_video"):
-            # Instagram hides the file of some videos; the cover alone would pass for a photo.
-            if not item.get("video_url"):
+            if item.get("video_url"):
+                return Video(
+                    resource_url=item["video_url"],
+                    mime_type="video/mp4",
+                    thumbnail_url=item.get("display_url"),
+                )
+            if not cover_for_hidden_video:
                 raise ParseError("Instagram embed data has no video file")
-            return Video(
-                resource_url=item["video_url"],
-                mime_type="video/mp4",
-                thumbnail_url=item.get("display_url"),
-            )
         return Photo(resource_url=item["display_url"])
 
     @classmethod
