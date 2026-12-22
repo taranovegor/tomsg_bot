@@ -208,6 +208,26 @@ class TestEmbedFallback:
         with patch("parsers.instagram.parser.requests.get", return_value=embed):
             return parser._from_embed(REEL_URL, "ABC123xyz")
 
+    def test_hidden_video_is_not_a_photo(self, parser):
+        post = {**VIDEO_POST, "video_url": None}
+        with pytest.raises(ParseError, match="no video file"):
+            self.parse_embed(parser, embed_page(post))
+
+    def test_hidden_video_falls_back_to_redirect(self, parser):
+        video = slide("video")
+        video.url = "https://cdn.test/m"
+
+        def get(url, **kwargs):
+            if "kkinstagram.com" in url:
+                return video
+            return get_with_dead_mirror(embed_page({**VIDEO_POST, "video_url": None}))(
+                url, **kwargs
+            )
+
+        with patch("parsers.instagram.parser.requests.get", get):
+            content = parser.parse(REEL_URL)
+        assert content.media == [Video(resource_url="https://cdn.test/m", mime_type="video/mp4")]
+
     def test_page_without_data(self, parser):
         with pytest.raises(ParseError, match="not found"):
             self.parse_embed(parser, FakeResponse("<html></html>"))
@@ -252,6 +272,51 @@ class TestRedirectFallback:
 
     def test_html_answer_is_not_media(self, parser):
         with patch("parsers.instagram.parser.requests.get", self.get(FakeResponse("<html/>"))):
+            with pytest.raises(ParseError, match="not found"):
+                parser.parse(REEL_URL)
+
+
+class TestPoolFallback:
+    @staticmethod
+    def get(pool_pages: list[FakeResponse]):
+        """Every earlier source fails; the pool answers with the next page of `pool_pages`."""
+        pages = iter(pool_pages)
+
+        def get(url, **kwargs):
+            if "zzinstagram.com" in url:
+                return next(pages)
+            if "cdn.test" in url:
+                return slide("video")
+            if "kkinstagram.com" in url:
+                return FakeResponse("<html/>")
+            return get_with_dead_mirror(FakeResponse("<html></html>"))(url, **kwargs)
+
+        return get
+
+    def test_retries_until_a_backend_gives_video(self, parser):
+        video = FakeResponse('<meta property="og:video" content="https://cdn.test/v.mp4"/>')
+        pages = [FakeResponse("<html/>"), video]
+        with patch("parsers.instagram.parser.requests.get", self.get(pages)):
+            content = parser.parse(REEL_URL)
+        assert content.media == [
+            Video(resource_url="https://cdn.test/v.mp4", mime_type="video/mp4")
+        ]
+
+    def test_skips_a_file_that_is_not_video(self, parser):
+        page = FakeResponse('<meta property="og:video" content="https://cdn.test/v.mp4"/>')
+
+        def get(url, **kwargs):
+            if "cdn.test" in url:
+                return FakeResponse("<html/>")
+            return TestPoolFallback.get([page] * 3)(url, **kwargs)
+
+        with patch("parsers.instagram.parser.requests.get", get):
+            with pytest.raises(ParseError, match="not found"):
+                parser.parse(REEL_URL)
+
+    def test_gives_up_after_three_attempts(self, parser):
+        pages = [FakeResponse("<html/>")] * 3
+        with patch("parsers.instagram.parser.requests.get", self.get(pages)):
             with pytest.raises(ParseError, match="not found"):
                 parser.parse(REEL_URL)
 

@@ -24,6 +24,10 @@ _SLIDE_URL = "https://eeinstagram.com/videos/{code}/{index}"
 _EMBED_URL = "https://www.instagram.com/p/{code}/embed/captioned/"
 # Last resort: answers a preview bot with a redirect to the media file, no caption or author.
 _REDIRECT_URL = "https://kkinstagram.com/p/{code}/"
+# Last resort too: a pool of InstaFix backends, each call may hit another one. Some of them
+# put the video file in og:video.
+_POOL_URL = "https://zzinstagram.com/reel/{code}/"
+_POOL_ATTEMPTS = 3
 _PREVIEW_USER_AGENT = "TelegramBot (like TwitterBot)"
 # Instagram allows up to 20 slides in a post.
 _MAX_SLIDES = 20
@@ -64,7 +68,41 @@ class Parser(BaseParser):
         except ParseError as e:
             logging.debug("instagram embed failed for %s: %s", code, e)
 
-        return self._from_redirect(url, code)
+        try:
+            return self._from_redirect(url, code)
+        except ParseError as e:
+            logging.debug("instagram redirect failed for %s: %s", code, e)
+
+        return self._from_pool(url, code)
+
+    def _from_pool(self, url: str, code: str) -> Content:
+        for _ in range(_POOL_ATTEMPTS):
+            try:
+                page = requests.get(
+                    _POOL_URL.format(code=code), headers=self.headers, timeout=self.timeout
+                )
+            except requests.RequestException as e:
+                logging.debug("instagram pool failed for %s: %s", code, e)
+                continue
+            meta = {
+                m["key"]: html.unescape(m["value"]) for m in self.META_REGEX.finditer(page.text)
+            }
+            if "og:video" in meta and self._is_video_file(meta["og:video"]):
+                return Content(
+                    backlink=Link(url),
+                    media=[Video(resource_url=meta["og:video"], mime_type="video/mp4")],
+                )
+        raise ParseError("Instagram post not found")
+
+    def _is_video_file(self, file_url: str) -> bool:
+        """Some backends give a URL that redirects in a loop or answers with a page."""
+        try:
+            with requests.get(
+                file_url, headers=self.headers, timeout=self.timeout, stream=True
+            ) as response:
+                return response.ok and response.headers.get("Content-Type", "").startswith("video/")
+        except requests.RequestException:
+            return False
 
     def _from_redirect(self, url: str, code: str) -> Content:
         try:
@@ -129,7 +167,10 @@ class Parser(BaseParser):
 
     @staticmethod
     def _embed_item(item: dict) -> Photo | Video:
-        if item.get("is_video") and item.get("video_url"):
+        if item.get("is_video"):
+            # Instagram hides the file of some videos; the cover alone would pass for a photo.
+            if not item.get("video_url"):
+                raise ParseError("Instagram embed data has no video file")
             return Video(
                 resource_url=item["video_url"],
                 mime_type="video/mp4",

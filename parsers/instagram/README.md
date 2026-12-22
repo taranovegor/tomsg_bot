@@ -24,6 +24,9 @@ like and comment counters. The mirror does not give the counters.
 If the embed page has no data, the parser asks `kkinstagram.com/p/<id>/`. It redirects a preview
 bot to the media file. The parser takes the file URL. This gives one video or photo, no caption.
 
+If that fails too, the parser asks `zzinstagram.com/reel/<id>/` up to 3 times. It is a pool of
+InstaFix backends, and some of them give the video file in `og:video`.
+
 A `share/` link is opened once to find the post it redirects to.
 
 ## Configuration
@@ -33,6 +36,6 @@ None. The parser uses the common parser timeout.
 `@register("instagram")` → service key `parser_instagram`.
 
 ## Notes & limitations
-- The mirror is a third-party service. If it stops answering, the parser uses the embed page, then `kkinstagram.com`.
-- If all three fail, the parser raises `ParseError`.
+- The mirror is a third-party service. If it stops answering, the parser uses the embed page, then `kkinstagram.com`, then `zzinstagram.com`.
+- If all four fail, the parser raises `ParseError`.
 - Neither source gives a publish date.
